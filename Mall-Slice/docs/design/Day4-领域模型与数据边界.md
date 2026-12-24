@@ -45,10 +45,11 @@
 | OrderGroup | `buyerUserId`、聚合展示状态、创建时间、幂等结果关联。 | 归属买家；由一次结算创建；状态从 StoreOrder 聚合。 |
 | StoreOrder | `orderGroupId`、`storeId`、状态、金额、过期时间。 | 归属一个 OrderGroup 且仅对应一个 Store。 |
 | OrderItem | 商品、SKU、规格、成交单价、图片和数量快照。 | 归属 StoreOrder；创建后不从实时商品数据回填。 |
-| OrderAddressSnapshot | 收货人、手机号、省市区、详细地址快照。 | 服务于订单历史展示；应独立于 Address。快照挂载在 OrderGroup 还是每个 StoreOrder 待确认。 |
+| OrderAddressSnapshot | 收货人、手机号、省市区、详细地址快照。 | 每个 StoreOrder 保存独立快照；独立于 Address。 |
 | InventoryReservation | `storeOrderId`、`skuId`、预占数量、状态。 | 归属待支付 StoreOrder；支付成功消耗，取消或过期释放。 |
 | IdempotencyRecord | `buyerUserId`、幂等键、请求指纹、订单结果引用。 | 归属创建订单请求；保证同键同请求返回相同结果，同键异请求被拒绝。 |
 | PaymentAttempt | `orderGroupId`、尝试结果、发生时间。 | 归属 OrderGroup；失败或取消不改变待支付订单状态。 |
+| RefundApplication | 买家对单个已支付店铺订单提交的整单退款申请，记录处理结果和幂等关联。 | 归属 StoreOrder；独立流程处理，同一订单不允许多个并行有效申请。 |
 
 ### 库存表示约定
 
@@ -85,8 +86,9 @@ erDiagram
 
     ORDER_GROUP ||--o{ STORE_ORDER : splits_into
     ORDER_GROUP ||--o{ PAYMENT_ATTEMPT : has
-    ORDER_GROUP ||--|| ORDER_ADDRESS_SNAPSHOT : snapshots
-    STORE_ORDER ||--o{ ORDER_ITEM : contains
+    STORE_ORDER ||--|| ORDER_ADDRESS_SNAPSHOT : snapshots
+    STORE_ORDER ||--|| ORDER_ITEM : contains
+    STORE_ORDER ||--o{ REFUND_APPLICATION : has
     STORE_ORDER ||--o{ INVENTORY_RESERVATION : reserves
     SKU ||--o{ ORDER_ITEM : sold_as_snapshot
     SKU ||--o{ INVENTORY_RESERVATION : reserved_from
@@ -100,7 +102,7 @@ erDiagram
 - 一个店家可拥有多个 Store；每个 Store 仅归属一个店家。
 - 一个 Product 仅归属一个 Store；一个 Product 可拥有多个 SKU。
 - 一个 Cart 仅归属一个买家，但 CartItem 可引用不同店铺商品的 SKU。
-- 一个 OrderGroup 可拆分为多个 StoreOrder；每个 StoreOrder 只能包含一个 Store 的 OrderItem。
+- 一个 OrderGroup 可拆分为多个 StoreOrder；每个购物车项生成一个 StoreOrder，同一店铺可有多个 StoreOrder，每个订单包含一个 OrderItem。
 - 一个 StoreOrder 的库存预占只能引用该订单项对应的 SKU。
 - OrderItem 和 OrderAddressSnapshot 是历史快照，不能通过实时 Product、SKU、Address 更新而改变。
 
@@ -111,7 +113,7 @@ erDiagram
 | 身份与认证（User） | User、AuthSession、RefreshToken、PasswordResetToken | 用户身份、角色能力、当前会话失效。 | 向其他模块提供当前用户和授权结果，不暴露密码凭据。 |
 | 店铺与目录（Store / Product） | Store、Product、SKU、Category、MediaAsset | 资源归属、分类限制、上架意图、商品与 SKU 可售状态。 | 下单与购物车仅读取可售性、当前 SKU 价格和库存。 |
 | 买家资产（Cart / Address） | Cart、CartItem、Address | 只允许买家管理自己的购物车与地址；失效项保留。 | 创建订单时提供选择项和地址，订单侧复制快照而非持有实时对象。 |
-| 订单与库存（OrderGroup） | OrderGroup、StoreOrder、OrderItem、OrderAddressSnapshot、InventoryReservation、IdempotencyRecord | 按店铺拆单、金额重算、快照、幂等、库存预占与释放。 | 读取目录当前状态；向支付模块提供仍待支付的 StoreOrder。 |
+| 订单与库存（OrderGroup） | OrderGroup、StoreOrder、OrderItem、OrderAddressSnapshot、InventoryReservation、IdempotencyRecord | 按购物车项拆单、金额重算、快照、幂等、库存预占与释放。 | 读取目录当前状态；向支付模块提供仍待支付的 StoreOrder。 |
 | 支付（PaymentAttempt） | PaymentAttempt | 记录每次模拟支付结果；失败或取消可重试。 | 成功时驱动待支付 StoreOrder 变为 Paid；不负责资金分账。 |
 | 平台治理（Store 状态） | Store 的治理状态 | 仅管理员可将店铺切换为营业或整改。 | 目录、购物车结算和订单创建读取该状态；不直接改写订单或库存。 |
 
@@ -120,7 +122,7 @@ erDiagram
 1. Product 与 SKU 不拥有订单历史。订单创建后，OrderItem 自己持有成交快照。
 2. Cart 不拥有库存。加入购物车不预占库存，库存仅在创建 `PendingPayment` StoreOrder 时预占。
 3. PaymentAttempt 不直接拥有订单状态；它的处理结果通过受控状态转换影响 StoreOrder。
-4. Store 的“整改”阻止后续结算和新订单创建，但 PRD 未规定是否影响已创建待支付订单，不能自行扩展处理。
+4. Store 的“整改”阻止后续结算、新订单创建及该店铺待支付订单的支付；其他符合条件的订单可选择支付。
 5. `OrderGroup` 是一次结算的业务容器；`StoreOrder` 是库存释放、取消和状态转换的最小订单边界。
 
 ## 5. 状态机与状态来源
@@ -136,6 +138,7 @@ erDiagram
 | OrderGroup | `PendingPayment`、`Paid`、`PartiallyPaid`、`Cancelled`、`Expired`；由 StoreOrder 聚合。 | 随子订单状态变化自动重新聚合。 | 人工独立修改订单组状态。 |
 | PaymentAttempt | `Succeeded`、`Failed`、`Cancelled`。 | 每次模拟操作创建一条结果记录。 | 将失败或取消直接等同于订单取消。 |
 | InventoryReservation | 逻辑状态为预占中、已消耗、已释放。 | 创建待支付订单时预占；支付成功消耗；取消或过期释放。 | 支付失败或支付尝试取消时释放。 |
+| RefundStatus | 店铺订单独立退款字段：0 未申请、1 处理中、2 失败、3 撤销、99 完成。 | 创建申请后处理；失败或拒绝后可重新申请。 | 不因退款改变原订单状态；拒绝映射与撤销规则待确认。 |
 
 ### 5.2 订单组状态聚合规则
 
@@ -156,7 +159,7 @@ erDiagram
 | INV-03 | 只有营业 Store 的可售 Product 与 SKU 才能参与结算和创建订单。 | 购物车结算、直接购买、订单创建。 |
 | INV-04 | Cart、Address、OrderGroup 只能被其买家所有者读取或修改。 | 所有买家资源接口。 |
 | INV-05 | 店家只能管理自己 Store 下的 Product、SKU、图片，且只能只读查看本店 StoreOrder。 | 所有店家资源接口。 |
-| INV-06 | 一次跨店结算只创建一个 OrderGroup；每个参与店铺创建一个且仅一个对应 StoreOrder。 | 创建订单事务。 |
+| INV-06 | 一次结算创建一个 OrderGroup；每个选中的 CartItem 创建一个 StoreOrder；直接购买一个 SKU 创建一个 StoreOrder。 | 创建订单事务。 |
 | INV-07 | StoreOrder 的 OrderItem 只能属于该 Store；不得跨店混入。 | 创建订单事务。 |
 | INV-08 | 同一买家、同一幂等键、同一请求内容必须返回同一订单结果；同键不同内容必须被拒绝。 | 创建订单事务。 |
 | INV-09 | 创建待支付订单时，价格由服务端按当前 SKU 重新计算；前端金额不可信。 | 创建订单事务。 |
@@ -173,11 +176,11 @@ erDiagram
 | 操作 | 必须原子保持一致的数据 | 成功结果 | 失败结果 |
 | --- | --- | --- | --- |
 | 创建订单 | 幂等记录、SKU 当前价格与可售性、库存预占、OrderGroup、StoreOrder、OrderItem、地址快照。 | 创建一个订单组和按店铺拆分的待支付订单，并预占库存。 | 不创建可见订单，不留下孤儿预占或不完整幂等结果。 |
-| 模拟支付成功 | PaymentAttempt、仍为 PendingPayment 的 StoreOrder、对应库存预占。 | 记录 Succeeded；待支付子订单变 Paid；预占正式消耗。 | 不得部分写入且无法恢复。 |
+| 模拟支付成功 | PaymentAttempt、支付范围内符合条件的 PendingPayment StoreOrder、对应库存预占。 | 记录 Succeeded；成功支付的子订单变 Paid；对应预占正式消耗。整改店铺不得支付。 | 不得部分写入且无法恢复；跨店混合场景的支付范围与金额待确认。 |
 | 模拟支付失败 / 取消支付 | PaymentAttempt。 | 记录 Failed / Cancelled；订单及库存预占保持。 | 不得把订单改为 Cancelled 或释放库存。 |
 | 买家取消店铺订单 | StoreOrder、其 InventoryReservation、OrderGroup 聚合状态。 | 仅目标订单 Cancelled 并释放其预占。 | 无权限或状态不符时不改变任何数据。 |
 | 15 分钟超时 | 目标 StoreOrder、其 InventoryReservation、OrderGroup 聚合状态。 | 目标订单 Expired 并释放其预占。 | 已 Paid / Cancelled 的订单不得被改为 Expired。 |
-| 店铺整改 | Store 状态。 | 后续结算和订单创建被阻止。 | 不应隐式修改历史订单、库存预占或支付记录。 |
+| 店铺整改 | Store 状态及支付时的店铺状态校验。 | 阻止后续结算、新订单及该店铺待支付订单支付。 | 已有订单、库存处理与跨店支付策略待确认。 |
 
 ### 7.2 并发与幂等要求
 
@@ -242,12 +245,13 @@ erDiagram
 | US-BUYER-004 | Address | 买家维护自己的地址与默认标识。 |
 | US-BUYER-005 | Address、OrderAddressSnapshot | 只能选择自己的地址；创建订单时复制快照。 |
 | US-BUYER-006 | CartItem、Store、SKU | 仅有效项可从多店购物车进入一次结算。 |
-| US-BUYER-007 | IdempotencyRecord、OrderGroup、StoreOrder、OrderItem、InventoryReservation | 幂等、按店拆单、服务端重算、快照与预占。 |
-| US-BUYER-008 | PaymentAttempt、StoreOrder、InventoryReservation | 支付成功：Succeeded、子订单 Paid、预占消耗。 |
+| US-BUYER-007 | IdempotencyRecord、OrderGroup、StoreOrder、OrderItem、InventoryReservation | 幂等、按购物车项拆单、服务端重算、快照与预占。 |
+| US-BUYER-008 | PaymentAttempt、StoreOrder、InventoryReservation | 支付成功：Succeeded、符合条件的子订单 Paid、对应预占消耗；整改店铺不得支付。 |
 | US-BUYER-009 | PaymentAttempt、StoreOrder、InventoryReservation | 失败 / 取消支付尝试：记录结果，订单仍 PendingPayment，可重试。 |
 | US-BUYER-010 | StoreOrder、InventoryReservation、OrderGroup | 取消一个 PendingPayment 子订单，仅释放自身预占。 |
 | US-BUYER-011 | OrderGroup、StoreOrder、OrderItem、OrderAddressSnapshot | 查询自己的订单与聚合展示状态。 |
 | US-BUYER-012 | CartItem、Store、Product、SKU | 失效购物车项保留、提示原因、禁止结算。 |
+| US-BUYER-013 | StoreOrder、RefundApplication、RefundStatus | 已支付订单整单申请退款；防重复，退款不直接修改库存。 |
 | US-SELLER-001 | User、店家能力 | 店家注册不自动创建 Store。 |
 | US-SELLER-002 | Store | 一个店家可创建多个 Store；新建默认营业。 |
 | US-SELLER-003 | Store、Product、Category | 商品归属自己的 Store；只能选择预置分类。 |
@@ -268,7 +272,7 @@ erDiagram
 | 编号 | 问题 | 对模型的影响 | 进入实现前是否必须确认 |
 | --- | --- | --- | --- |
 | OQ-01 | 图片存储位置、访问 URL、替换和删除策略。 | MediaAsset 的引用、生命周期和清理任务。 | 是，图片上传实现前。 |
-| OQ-02 | 部署平台、域名及开发 / 测试 / 生产配置隔离。 | 不改变核心领域对象，但影响文件 URL、Token 配置和运行环境。 | 是，部署前。 |
+| OQ-02 | 先本地开发测试，完成后再部署服务器；平台、域名和环境配置隔离待确认。 | 影响文件 URL、Token 配置和运行环境。 | 是，部署前。 |
 | OQ-03 | access token 时长、refresh token 轮换、最长会话、密码重置后的会话吊销。 | AuthSession、RefreshToken、PasswordResetToken 的状态和失效策略。 | 是，认证实现前。 |
 
 ### 11.2 Day 4 新识别、需要业务确认的问题
@@ -276,11 +280,11 @@ erDiagram
 | 编号 | 问题 | 当前文档处理方式 | 建议确认时点 |
 | --- | --- | --- | --- |
 | DQ-01 | 注册字段、账号唯一性、密码规则、登录失败限制和管理员账号预置方式。 | 仅建模 User 与会话，不假设具体字段或安全策略。 | 开始认证 API 前。 |
-| DQ-02 | 同一 SKU 重复加入购物车是合并数量还是新增项；购物车数量上限是什么。 | CartItem 仅表达 SKU 与数量，不规定合并策略。 | 购物车实现前。 |
-| DQ-03 | AddressSnapshot 应挂在 OrderGroup（一次结算共用）还是每个 StoreOrder（各自独立快照）。 | 关系图暂挂在 OrderGroup；StoreOrder 查询可经其读取。 | 数据表与订单查询 API 设计前。 |
+| DQ-02 | 同一 SKU 重复加入合并数量；上限暂定 100。 | 上限按 SKU 种类、单项数量还是总件数计算，以及超限处理待确认。 | 购物车实现前。 |
+| DQ-03 | AddressSnapshot 归属。 | 已确认每个 StoreOrder 保存独立地址快照。 | 已确认。 |
 | DQ-04 | SKU 编码唯一性范围、店家补货入口、库存调整校验和审计需求。 | 使用 SKU + InventoryReservation 逻辑模型；不定义库存调整动作。 | 商品 / 库存管理实现前。 |
-| DQ-05 | 店铺进入整改后，已创建但未支付的 StoreOrder 是否仍允许支付。 | 仅按 PRD 阻止后续结算和新订单；不改变已存在订单。 | 支付与店铺治理联调前。 |
-| DQ-06 | Product、SKU、订单、支付尝试和库存预占的物理删除 / 归档规则。 | 只保证订单快照不受实时数据影响；不定义物理删除。 | 数据库迁移与运维策略前。 |
+| DQ-05 | 整改店铺的待支付 StoreOrder 不允许支付。 | 已确认可支付其他店铺订单，系统默认选中并允许买家调整；金额或范围变化需重新确认；并发按生效先后裁决。交互与并发实现待设计。 | 支付与店铺治理联调前。 |
+| DQ-06 | Product、SKU、订单、支付尝试和库存预占的物理删除 / 归档规则。 | 已确认本阶段不定义物理删除，保证历史快照不受影响。 | 后续需要时再确定。 |
 | DQ-07 | 支付成功、买家取消和超时任务同时发生时的最终裁决与用户提示规则。 | 采用仅允许作用于 PendingPayment 的条件状态转换；具体冲突提示未定义。 | 支付状态机和并发测试设计前。 |
 
 ### 11.3 本文已作出的设计决策
@@ -290,3 +294,10 @@ erDiagram
 3. Product 与 SKU 的“售罄”是派生结果，不作为店家任意可写的字段。
 4. 订单创建以服务端重新校验和创建时快照为准；客户端展示信息只用于交互，不是成交事实来源。
 5. 未确认项保持为待确认，不得在 Day 5 API 或数据库实现中被默认为既定规则。
+6. 每个购物车项对应一个店铺订单；退款申请按店铺订单整单提交，退款状态独立于原订单状态，退款不直接改变库存。
+
+### 11.4 退款申请待确认
+
+- 拒绝如何映射至 `RefundStatus`、撤销条件与操作人、失败或拒绝后重新申请的流程。
+- 退款独立处理流程、申请可见范围、资金处理或模拟边界、幂等键作用域和结果保留策略。
+- 退款后库存由独立模块处理，回补时机与方式待确认；创建申请不等于退款成功。
